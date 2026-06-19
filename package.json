@@ -1,0 +1,17 @@
+{
+  "name": "antidote-exp-bot",
+  "version": "1.0.0",
+  "description": "ANTIDOTE EXP - bot de Discord para VC, niveles, top y roles automaticos",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "@discordjs/voice": "latest",
+    "discord.js": "latest",
+    "express": "latest"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
