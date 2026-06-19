@@ -9,7 +9,8 @@
   "dependencies": {
     "@discordjs/voice": "latest",
     "discord.js": "latest",
-    "express": "latest"
+    "express": "latest",
+    "mongodb": "latest"
   },
   "engines": {
     "node": ">=18.0.0"

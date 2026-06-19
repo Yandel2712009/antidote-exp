@@ -1,4 +1,3 @@
-const fs = require('fs');
 const express = require('express');
 const {
   Client,
@@ -6,11 +5,10 @@ const {
   SlashCommandBuilder,
   REST,
   Routes,
-  EmbedBuilder,
-  AttachmentBuilder,
-  PermissionFlagsBits
+  EmbedBuilder
 } = require('discord.js');
 const { joinVoiceChannel, getVoiceConnection } = require('@discordjs/voice');
+const { MongoClient } = require('mongodb');
 
 const TOKEN = process.env.TOKEN;
 const CLIENT_ID = process.env.CLIENT_ID || '1499976204311204001';
@@ -24,25 +22,22 @@ const ADMIN_ROLE_IDS = (process.env.ADMIN_ROLE_IDS || '1383277737925410977,14903
 const XP_PER_MINUTE = Number(process.env.XP_PER_MINUTE || 1);
 const XP_PER_LEVEL = Number(process.env.XP_PER_LEVEL || 60);
 const MAX_LEVEL = Number(process.env.MAX_LEVEL || 100);
-const DATA_FILE = './niveles.json';
+const MONGO_URI = process.env.MONGO_URI;
 
 if (!TOKEN || TOKEN.includes('PON_AQUI')) {
   console.error('Falta TOKEN en las variables de entorno.');
   process.exit(1);
 }
+if (!MONGO_URI) {
+  console.error('Falta MONGO_URI en Render Environment.');
+  process.exit(1);
+}
 
-let data = fs.existsSync(DATA_FILE) ? JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')) : {};
+let mongo;
+let usersCol;
+let metaCol;
 let puedeSalir = false;
 let lastTopMessageId = null;
-
-function saveData() {
-  fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2));
-}
-
-function userData(userId) {
-  if (!data[userId]) data[userId] = { xp: 0, nivel: 1, minutos: 0 };
-  return data[userId];
-}
 
 function levelFromXp(xp) {
   return Math.min(MAX_LEVEL, Math.floor(xp / XP_PER_LEVEL) + 1);
@@ -54,6 +49,47 @@ function levelRoleName(level) {
 
 function isAdmin(member) {
   return ADMIN_ROLE_IDS.some(id => member.roles.cache.has(id));
+}
+
+async function connectMongo() {
+  mongo = new MongoClient(MONGO_URI);
+  await mongo.connect();
+
+  const db = mongo.db('antidote_exp');
+  usersCol = db.collection('voice_levels');
+  metaCol = db.collection('bot_meta');
+
+  await usersCol.createIndex({ xp: -1 });
+  const meta = await metaCol.findOne({ _id: 'settings' });
+  if (meta?.lastTopMessageId) lastTopMessageId = meta.lastTopMessageId;
+
+  console.log('✅ MongoDB conectado. Los niveles se guardan permanente.');
+}
+
+async function getUser(userId) {
+  let u = await usersCol.findOne({ _id: userId });
+  if (!u) {
+    u = { _id: userId, xp: 0, nivel: 1, minutos: 0 };
+    await usersCol.insertOne(u);
+  }
+  return u;
+}
+
+async function saveUser(userId, patch) {
+  await usersCol.updateOne(
+    { _id: userId },
+    { $set: patch },
+    { upsert: true }
+  );
+}
+
+async function saveTopMessageId(id) {
+  lastTopMessageId = id;
+  await metaCol.updateOne(
+    { _id: 'settings' },
+    { $set: { lastTopMessageId: id } },
+    { upsert: true }
+  );
 }
 
 const client = new Client({
@@ -96,8 +132,8 @@ async function ensureRoleForLevel(member, level) {
     const guild = member.guild;
     const safeLevel = Math.min(MAX_LEVEL, Math.max(1, level));
 
-    // No crea roles. Solo usa los roles que ya existen: LvL1, LvL2, ... LvL100
-    // No quita niveles anteriores. Si llega a LvL10, mantiene LvL1-LvL10.
+    // NO crea roles. Usa los roles ya creados: LvL1, LvL2, ... LvL100.
+    // NO quita roles anteriores. Si llega a LvL10, mantiene LvL1-LvL10.
     for (let i = 1; i <= safeLevel; i++) {
       const roleName = levelRoleName(i);
       const role = guild.roles.cache.find(r => r.name === roleName);
@@ -120,28 +156,29 @@ async function ensureRoleForLevel(member, level) {
 async function addXp(member, minutes) {
   if (!member || member.user.bot) return;
 
-  const u = userData(member.id);
-  const oldLevel = u.nivel;
+  const u = await getUser(member.id);
+  const oldLevel = u.nivel || 1;
 
-  u.minutos += minutes;
-  u.xp += minutes * XP_PER_MINUTE;
-  u.nivel = levelFromXp(u.xp);
+  const newMinutes = (u.minutos || 0) + minutes;
+  const newXp = (u.xp || 0) + minutes * XP_PER_MINUTE;
+  const newLevel = levelFromXp(newXp);
 
-  // Siempre intenta asegurar los roles del nivel actual.
-  // Esto arregla LvL1 y mantiene todos los roles anteriores.
-  await ensureRoleForLevel(member, u.nivel);
+  await saveUser(member.id, {
+    xp: newXp,
+    nivel: newLevel,
+    minutos: newMinutes,
+    updatedAt: new Date()
+  });
 
-  if (u.nivel > oldLevel) {
-    await logMessage(`🔥 ${member} subio a **${levelRoleName(u.nivel)}** por estar activo en VC.`);
+  await ensureRoleForLevel(member, newLevel);
+
+  if (newLevel > oldLevel) {
+    await logMessage(`🔥 ${member} subio a **${levelRoleName(newLevel)}** por estar activo en VC.`);
   }
-
-  saveData();
 }
 
-function topList(limit = 10) {
-  return Object.entries(data)
-    .sort((a, b) => b[1].xp - a[1].xp)
-    .slice(0, limit);
+async function topList(limit = 10) {
+  return await usersCol.find({}).sort({ xp: -1 }).limit(limit).toArray();
 }
 
 async function updateTopChannel() {
@@ -149,9 +186,9 @@ async function updateTopChannel() {
     const ch = await client.channels.fetch(TOP_CHANNEL_ID);
     if (!ch) return;
 
-    const top = topList(10);
+    const top = await topList(10);
     const desc = top.length
-      ? top.map(([id, u], i) => `**${i + 1}.** <@${id}> — **${levelRoleName(u.nivel)}** | ${u.xp} XP | ${u.minutos} min`).join('\n')
+      ? top.map((u, i) => `**${i + 1}.** <@${u._id}> — **${levelRoleName(u.nivel || 1)}** | ${u.xp || 0} XP | ${u.minutos || 0} min`).join('\n')
       : 'Todavia no hay usuarios con XP en voice.';
 
     const embed = new EmbedBuilder()
@@ -169,29 +206,29 @@ async function updateTopChannel() {
     }
 
     const msg = await ch.send({ embeds: [embed] });
-    lastTopMessageId = msg.id;
+    await saveTopMessageId(msg.id);
   } catch (e) {
     console.log('No pude actualizar top:', e.message);
   }
 }
 
+async function tickVoiceXp() {
+  const guild = client.guilds.cache.get(GUILD_ID);
+  const vc = guild?.channels.cache.get(VOICE_CHANNEL_ID);
+  if (!vc) return;
+
+  for (const member of vc.members.values()) {
+    await addXp(member, 1);
+  }
+}
+
 client.once('ready', async () => {
   console.log(`✅ ${client.user.tag} prendido.`);
-  const guild = client.guilds.cache.get(GUILD_ID);
   joinMainVoice();
   await logMessage(`✅ **${BOT_NAME}** prendido y conectado al voice.`);
   await updateTopChannel();
 
-  setInterval(async () => {
-    const guild = client.guilds.cache.get(GUILD_ID);
-    const vc = guild?.channels.cache.get(VOICE_CHANNEL_ID);
-    if (!vc) return;
-
-    for (const member of vc.members.values()) {
-      await addXp(member, 1);
-    }
-  }, 60 * 1000);
-
+  setInterval(tickVoiceXp, 60 * 1000);
   setInterval(updateTopChannel, 5 * 60 * 1000);
 });
 
@@ -206,14 +243,14 @@ client.on('interactionCreate', async interaction => {
 
   if (interaction.commandName === 'nivel') {
     const target = interaction.options.getUser('usuario') || interaction.user;
-    const u = userData(target.id);
-    return interaction.reply(`🏆 **${target.username}**\nNivel: **${levelRoleName(u.nivel)}**\nXP: **${u.xp}**\nTiempo en VC: **${u.minutos} minutos**`);
+    const u = await getUser(target.id);
+    return interaction.reply(`🏆 **${target.username}**\nNivel: **${levelRoleName(u.nivel || 1)}**\nXP: **${u.xp || 0}**\nTiempo en VC: **${u.minutos || 0} minutos**`);
   }
 
   if (interaction.commandName === 'topvc') {
-    const top = topList(10);
+    const top = await topList(10);
     const text = top.length
-      ? top.map(([id, u], i) => `**${i + 1}.** <@${id}> — **${levelRoleName(u.nivel)}** | ${u.xp} XP | ${u.minutos} min`).join('\n')
+      ? top.map((u, i) => `**${i + 1}.** <@${u._id}> — **${levelRoleName(u.nivel || 1)}** | ${u.xp || 0} XP | ${u.minutos || 0} min`).join('\n')
       : 'Todavia no hay top.';
     return interaction.reply(text);
   }
@@ -242,8 +279,13 @@ client.on('interactionCreate', async interaction => {
       return interaction.reply({ content: '❌ No tienes permiso.', ephemeral: true });
     }
     const target = interaction.options.getUser('usuario');
-    data[target.id] = { xp: 0, nivel: 1, minutos: 0 };
-    saveData();
+    await saveUser(target.id, { xp: 0, nivel: 1, minutos: 0, updatedAt: new Date() });
+
+    try {
+      const member = await interaction.guild.members.fetch(target.id);
+      await ensureRoleForLevel(member, 1);
+    } catch {}
+
     return interaction.reply(`✅ Nivel reiniciado para ${target}.`);
   }
 });
@@ -262,12 +304,21 @@ const commands = [
     .addUserOption(o => o.setName('usuario').setDescription('Usuario').setRequired(true))
 ].map(c => c.toJSON());
 
-(async () => {
+async function startBot() {
+  await connectMongo();
+
   const rest = new REST({ version: '10' }).setToken(TOKEN);
   await rest.put(Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID), { body: commands });
-  client.login(TOKEN);
-})();
+
+  await client.login(TOKEN);
+}
+
+startBot().catch(err => {
+  console.error('Error prendiendo el bot:', err);
+  process.exit(1);
+});
 
 const app = express();
-app.get('/', (req, res) => res.send(`${BOT_NAME} online`));
-app.listen(process.env.PORT || 3000, () => console.log('Web prendida para Render.'));
+app.get('/', (req, res) => res.send(`${BOT_NAME} online con MongoDB ✅`));
+app.get('/health', (req, res) => res.json({ ok: true, bot: BOT_NAME, time: new Date().toISOString() }));
+app.listen(process.env.PORT || 3000, () => console.log('Web prendida para Render / UptimeRobot.'));
