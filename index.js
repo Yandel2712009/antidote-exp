@@ -23,6 +23,7 @@ const ADMIN_ROLE_IDS = (process.env.ADMIN_ROLE_IDS || '1383277737925410977,14903
 
 const XP_PER_MINUTE = Number(process.env.XP_PER_MINUTE || 1);
 const XP_PER_LEVEL = Number(process.env.XP_PER_LEVEL || 60);
+const MAX_LEVEL = Number(process.env.MAX_LEVEL || 100);
 const DATA_FILE = './niveles.json';
 
 if (!TOKEN || TOKEN.includes('PON_AQUI')) {
@@ -44,7 +45,7 @@ function userData(userId) {
 }
 
 function levelFromXp(xp) {
-  return Math.floor(xp / XP_PER_LEVEL) + 1;
+  return Math.min(MAX_LEVEL, Math.floor(xp / XP_PER_LEVEL) + 1);
 }
 
 function levelRoleName(level) {
@@ -90,10 +91,35 @@ async function logMessage(text) {
   }
 }
 
+async function ensureAllLevelRoles(guild) {
+  console.log(`Verificando/creando roles LvL1 hasta LvL${MAX_LEVEL}...`);
+
+  for (let i = 1; i <= MAX_LEVEL; i++) {
+    const roleName = levelRoleName(i);
+    let role = guild.roles.cache.find(r => r.name === roleName);
+
+    if (!role) {
+      try {
+        role = await guild.roles.create({
+          name: roleName,
+          reason: `${BOT_NAME} creando roles automaticos de niveles VC`
+        });
+        console.log(`Rol creado: ${roleName}`);
+        await new Promise(resolve => setTimeout(resolve, 700));
+      } catch (e) {
+        console.log(`No pude crear ${roleName}:`, e.message);
+      }
+    }
+  }
+
+  console.log('Roles de niveles verificados.');
+}
+
 async function ensureRoleForLevel(member, level) {
   try {
     const guild = member.guild;
-    const roleName = levelRoleName(level);
+    const safeLevel = Math.min(MAX_LEVEL, Math.max(1, level));
+    const roleName = levelRoleName(safeLevel);
     let role = guild.roles.cache.find(r => r.name === roleName);
 
     if (!role) {
@@ -101,6 +127,13 @@ async function ensureRoleForLevel(member, level) {
         name: roleName,
         reason: `${BOT_NAME} rol automatico por nivel de VC`
       });
+    }
+
+    const levelRoles = guild.roles.cache.filter(r => /^LvL\d+$/.test(r.name));
+    const oldRoles = member.roles.cache.filter(r => /^LvL\d+$/.test(r.name) && r.id !== role.id);
+
+    if (oldRoles.size > 0) {
+      await member.roles.remove(oldRoles, 'Actualizando rol de nivel VC');
     }
 
     if (!member.roles.cache.has(role.id)) {
@@ -168,6 +201,9 @@ async function updateTopChannel() {
 
 client.once('ready', async () => {
   console.log(`✅ ${client.user.tag} prendido.`);
+  const guild = client.guilds.cache.get(GUILD_ID);
+  if (guild) await ensureAllLevelRoles(guild);
+
   joinMainVoice();
   await logMessage(`✅ **${BOT_NAME}** prendido y conectado al voice.`);
   await updateTopChannel();
@@ -227,6 +263,16 @@ client.on('interactionCreate', async interaction => {
     return interaction.reply('✅ Bot metido otra vez al voice.');
   }
 
+  if (interaction.commandName === 'crearroles') {
+    if (!isAdmin(interaction.member)) {
+      return interaction.reply({ content: '❌ No tienes permiso.', ephemeral: true });
+    }
+
+    await interaction.reply('⏳ Creando/verificando roles LvL1 hasta LvL100...');
+    await ensureAllLevelRoles(interaction.guild);
+    return interaction.followUp('✅ Roles LvL1 hasta LvL100 listos.');
+  }
+
   if (interaction.commandName === 'resetnivel') {
     if (!isAdmin(interaction.member)) {
       return interaction.reply({ content: '❌ No tienes permiso.', ephemeral: true });
@@ -246,6 +292,7 @@ const commands = [
   new SlashCommandBuilder().setName('topvc').setDescription('Ver top de voice'),
   new SlashCommandBuilder().setName('sacarbot').setDescription('Sacar el bot del VC'),
   new SlashCommandBuilder().setName('meterbot').setDescription('Meter el bot al VC'),
+  new SlashCommandBuilder().setName('crearroles').setDescription('Crear/verificar roles LvL1 hasta LvL100'),
   new SlashCommandBuilder()
     .setName('resetnivel')
     .setDescription('Resetear nivel de un usuario')

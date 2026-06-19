@@ -59,3 +59,12 @@ XP_PER_LEVEL=60
 - Use Slash Commands
 
 El rol del bot debe estar por encima de los roles LvL para poder asignarlos.
+
+## Actualizacion niveles 1-100
+
+- El bot crea automaticamente los roles `LvL1` hasta `LvL100` al prender.
+- Tambien puedes usar `/crearroles` para verificarlos/crearlos manualmente.
+- El nivel maximo es 100.
+- El bot entrega automaticamente el rol del nivel actual y quita roles viejos de nivel.
+
+Permiso requerido para crear/dar roles: el bot necesita `Manage Roles` y su rol debe estar por encima de los roles `LvL` en Discord.
